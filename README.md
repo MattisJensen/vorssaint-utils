@@ -118,6 +118,7 @@ Reorder or hide panel sections, choose a compact layout, and export settings to 
 - **Apps to leave alone.** Exclude chosen apps from mouse enhancements.
 - **Extra click filter.** Ignore accidental rapid clicks from worn mouse buttons without delaying normal clicks.
 - **Key debounce.** Filter repeated letters caused by a worn keyboard.
+- **Function Keys.** Choose standard F-keys or media keys for each app on Apple keyboards. Enable it from **Settings → Features**. Apps without a rule follow the macOS setting.
 - **Super key.** Use Caps Lock or a right-side modifier as a shortcut combination, with a separate tap action and app exclusions.
 - **Keyboard shortcuts.** Manage feature shortcuts in one place, including optional takeover of supported macOS shortcuts while a feature is active.
 

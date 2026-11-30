@@ -39,6 +39,7 @@ struct AppBundleList<Accessory: View>: View {
          bundleIDs: [String],
          reachesEveryApp: Bool = false,
          acceptsExecutables: Bool = false,
+         startsExpanded: Bool? = nil,
          onAdd: @escaping (String) -> Void,
          onRemove: @escaping (String) -> Void,
          @ViewBuilder accessory: @escaping (String) -> Accessory) {
@@ -52,7 +53,7 @@ struct AppBundleList<Accessory: View>: View {
         self.onAdd = onAdd
         self.onRemove = onRemove
         self.accessory = accessory
-        _isExpanded = State(initialValue: !bundleIDs.isEmpty)
+        _isExpanded = State(initialValue: startsExpanded ?? !bundleIDs.isEmpty)
     }
 
     var body: some View {
