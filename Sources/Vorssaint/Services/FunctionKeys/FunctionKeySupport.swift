@@ -3,7 +3,6 @@
 
 import Foundation
 
-/// The two native interpretations of the top row of an Apple keyboard.
 enum FunctionKeyMode: String, CaseIterable, Codable {
     case standard, media
 
@@ -28,7 +27,6 @@ enum FunctionKeyMode: String, CaseIterable, Codable {
     }
 }
 
-/// The live mode to give back and the saved macOS choice when we borrowed it.
 struct FunctionKeyOverride: Codable, Equatable {
     let baseline: FunctionKeyMode
     let applied: FunctionKeyMode

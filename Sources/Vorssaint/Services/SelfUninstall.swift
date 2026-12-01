@@ -82,7 +82,6 @@ enum SelfUninstall {
             }
         }
         DispatchQueue.main.async {
-            // Restore the keyboard mode before deleting its recovery record.
             guard suspendInputInterceptors(), FunctionKeyService.suspendForUninstall() else {
                 stop(L10n.shared.s.advancedUninstallFailedBody)
                 return

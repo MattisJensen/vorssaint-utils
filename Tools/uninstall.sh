@@ -147,7 +147,6 @@ for candidate in "$APP/Contents/MacOS/Vorssaint" "$LEGACY_APP/Contents/MacOS/Vor
     fi
 done
 # An older binary or an already trashed app can leave a legacy record behind.
-# Keep that data until the driver mode can be restored.
 if function_key_recovery_pending "$HOME/Library/Application Support/$BUNDLE/FunctionKeyRecovery.json"; then
     print -u2 "Function key recovery is still pending. The app's recovery data was kept."
     print -u2 "Restart the Mac and try uninstalling again."

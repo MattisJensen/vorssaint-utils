@@ -7,7 +7,6 @@ import IOKit
 import IOKit.hidsystem
 import SystemConfiguration
 
-/// Changes the keyboard driver's runtime Fn mode when keyboard focus moves.
 /// All work runs on the main thread. The saved macOS setting is never written.
 final class FunctionKeyService: ObservableObject {
     static let shared = FunctionKeyService()
@@ -74,7 +73,6 @@ final class FunctionKeyService: ObservableObject {
         service.releaseOwnership()
     }
 
-    /// Full uninstall must not remove a legacy record before the mode it owns is restored.
     static func suspendForUninstall() -> Bool {
         let service = shared
         service.suspendedForUninstall = true
@@ -178,8 +176,7 @@ final class FunctionKeyService: ObservableObject {
             recoveryPending = false
         case .busy:
             recoveryPending = Self.fileExists(at: Self.legacyRecoveryURL)
-            // Normal release wakes us through the notification. A slow check
-            // also picks up the lock if the owning process exits abruptly.
+            // An abrupt exit releases the lock without sending a notification.
             waitingForOwnership = requested != nil || recoveryPending
             if waitingForOwnership { scheduleRetry(after: 1) }
         case .failed:

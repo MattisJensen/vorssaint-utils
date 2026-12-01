@@ -4,9 +4,7 @@
 import Darwin
 import Foundation
 
-/// The release and Developer builds share one keyboard mode and one recovery
-/// record. Only the process holding this lock can change either of them.
-/// Access is confined to the main thread by FunctionKeyService.
+/// Serializes keyboard mode and recovery changes across Release and Developer builds.
 final class FunctionKeyOwnership {
     enum Acquisition: Equatable {
         case acquired, busy, unavailable
@@ -65,8 +63,7 @@ final class FunctionKeyOwnership {
 
     func release() {
         guard isHeld else { return }
-        // Closing releases flock. Leave the file in place so every process
-        // still opens the same inode when ownership is transferred.
+        // Keep the lock file so all processes continue to lock the same inode.
         Darwin.close(descriptor)
         descriptor = -1
         notifyRelease()
