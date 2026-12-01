@@ -542,6 +542,7 @@ if (( TEST )); then
         Sources/Vorssaint/Services/QuickTools/WindowActivationPolicy.swift
         Sources/Vorssaint/Services/KeyboardDebounce/KeyboardDebounceSupport.swift
         Sources/Vorssaint/Services/FunctionKeys/FunctionKeySupport.swift
+        Sources/Vorssaint/Services/FunctionKeys/FunctionKeyOwnership.swift
         Sources/Vorssaint/Core/FunctionKeyStrings.swift
         Sources/Vorssaint/Services/SuperKey/SuperKeySupport.swift
         Sources/Vorssaint/Services/SuperKey/SuperKeyMappingGuard.swift

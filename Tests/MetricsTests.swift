@@ -177,6 +177,7 @@ struct MetricsTests {
             ("keyboard", {
                 KeyboardFeatureTests.run(suite)
                 FunctionKeyTests.run(suite)
+                FunctionKeyOwnershipTests.run(suite)
                 AssistiveKeyboardTests.run(suite)
                 ScreenshotToolShortcutTests.run(suite)
             }),

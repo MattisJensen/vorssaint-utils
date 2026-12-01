@@ -28,16 +28,28 @@ enum FunctionKeyMode: String, CaseIterable, Codable {
     }
 }
 
-/// The mode to give back when the last override ends. A change by macOS or
-/// another tool replaces the baseline, so a stale record cannot undo it.
+/// The live mode to give back and the saved macOS choice when we borrowed it.
 struct FunctionKeyOverride: Codable, Equatable {
     let baseline: FunctionKeyMode
     let applied: FunctionKeyMode
+    let savedSystemMode: FunctionKeyMode?
 
     static func transition(current: FunctionKeyMode, requested: FunctionKeyMode?,
-                           previous: Self?) -> (target: FunctionKeyMode, next: Self?) {
-        let baseline = previous.flatMap { $0.applied == current ? $0.baseline : nil } ?? current
+                           savedSystemMode: FunctionKeyMode?, previous: Self?)
+        -> (target: FunctionKeyMode, next: Self?) {
+        let baseline: FunctionKeyMode
+        if let savedSystemMode, let savedBefore = previous?.savedSystemMode, savedSystemMode != savedBefore {
+            // A new preference can equal the live override, so comparing only
+            // the live mode cannot tell whether we still own that value.
+            baseline = savedSystemMode
+        } else if let previous, previous.applied == current {
+            baseline = previous.baseline
+        } else {
+            baseline = current
+        }
         let target = requested ?? baseline
-        return (target, target == baseline ? nil : Self(baseline: baseline, applied: target))
+        let next = target == baseline ? nil : Self(baseline: baseline, applied: target,
+                                                   savedSystemMode: savedSystemMode ?? previous?.savedSystemMode)
+        return (target, next)
     }
 }

@@ -75,13 +75,15 @@ enum SelfUninstall {
             DispatchQueue.main.async {
                 if sleepRestored { KeepAwakeManager.shared.resumeAfterSystemTeardown() }
                 Permissions.shared.refresh()
+                FunctionKeyService.resumeAfterFailedUninstall()
                 FeatureRuntime.shared.sync(AppFeature.allCases)
                 BrightnessService.shared.resumeInputTaps()
                 onFailure(body)
             }
         }
         DispatchQueue.main.async {
-            guard suspendInputInterceptors() else {
+            // Restore the keyboard mode before deleting its recovery record.
+            guard suspendInputInterceptors(), FunctionKeyService.suspendForUninstall() else {
                 stop(L10n.shared.s.advancedUninstallFailedBody)
                 return
             }

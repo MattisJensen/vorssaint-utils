@@ -112,6 +112,14 @@ spaces_removal_state() {
     spaces_leftover "$owed" "$journal" "$(spaces_dock_preference)" "$(spaces_dock_pid)"
 }
 
+function_key_recovery_pending() {
+    local record=$1 recorded current
+    [[ -e "$record" ]] || return 1
+    recorded="$(/usr/bin/plutil -extract bootSession raw -o - "$record" 2>/dev/null)" || return 0
+    current="$(/usr/sbin/sysctl -n kern.bootsessionuuid 2>/dev/null)" || return 0
+    [[ -z "$recorded" || -z "$current" || "${(U)recorded}" == "${(U)current}" ]]
+}
+
 echo "▸ Quitting…"
 pkill -x Vorssaint 2>/dev/null || true
 pkill -x VorssaintUtils 2>/dev/null || true
@@ -129,10 +137,26 @@ for candidate in "$APP/Contents/MacOS/Vorssaint" "$LEGACY_APP/Contents/MacOS/Vor
     if [[ -x "$candidate" ]]; then
         echo "▸ Detaching the fan helper and login item, restoring sleep and Space rearranging…"
         ran_app=1
-        if "$candidate" --uninstall; then detached=0; fi
+        if "$candidate" --uninstall; then
+            detached=0
+        elif (( $? == 3 )); then
+            print -u2 "Function keys could not be restored. The app and its recovery data were kept."
+            exit 1
+        fi
         break
     fi
 done
+# An older binary or an already trashed app can leave a legacy record behind.
+# Keep that data until the driver mode can be restored.
+if function_key_recovery_pending "$HOME/Library/Application Support/$BUNDLE/FunctionKeyRecovery.json"; then
+    print -u2 "Function key recovery is still pending. The app's recovery data was kept."
+    print -u2 "Restart the Mac and try uninstalling again."
+    exit 1
+fi
+if (( ! ran_app )) && function_key_recovery_pending \
+    "$HOME/Library/Application Support/com.vorssaint.function-keys/FunctionKeyRecovery.json"; then
+    print -u2 "The shared Function Keys recovery record was kept. Restart the Mac to reload its keyboard mode."
+fi
 # `detached` cannot tell a failed unregister from no binary having run, and the
 # second is ordinary: an app trashed by hand, then this script for the rest. It
 # also cannot see a daemon that went despite a reported failure. launchctl

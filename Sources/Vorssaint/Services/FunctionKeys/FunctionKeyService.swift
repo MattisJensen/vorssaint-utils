@@ -5,6 +5,7 @@ import AppKit
 import Combine
 import IOKit
 import IOKit.hidsystem
+import SystemConfiguration
 
 /// Changes the keyboard driver's runtime Fn mode when keyboard focus moves.
 /// All work runs on the main thread. The saved macOS setting is never written.
@@ -18,7 +19,11 @@ final class FunctionKeyService: ObservableObject {
         let override: FunctionKeyOverride
     }
 
-    private static let recoveryURL = PrivateFileStore.containerURL?
+    private enum UpdateResult { case done, busy, failed }
+
+    private static var initialized = false
+    private static let ownershipLock = FunctionKeyOwnership.sharedDirectory.map { FunctionKeyOwnership(directory: $0) }
+    private static let legacyRecoveryURL = PrivateFileStore.containerURL?
         .appendingPathComponent("FunctionKeyRecovery.json")
     private static let bootSession: UUID? = {
         let key = "kern.bootsessionuuid"
@@ -29,65 +34,83 @@ final class FunctionKeyService: ObservableObject {
         return UUID(uuidString: String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self))
     }()
 
-    private static var hasRecovery: Bool {
-        recoveryURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
-    }
-
+    private var ownership: FunctionKeyOwnership? { Self.ownershipLock }
     private var recovery: Recovery?
     private let workspace = NSWorkspace.shared
     private var observers: [NSObjectProtocol] = []
+    private var releaseObserver: NSObjectProtocol?
     private var rules: [String: FunctionKeyMode] = [:]
     private var sleeping = false
+    private var suspendedForUninstall = false
+    private var retry: DispatchWorkItem?
+    private var failedAttempts = 0
+    private var recoveryPending = false
+    private var waitingForOwnership = false
 
     private init() {
-        if let url = Self.recoveryURL, let data = try? Data(contentsOf: url),
-           let saved = try? JSONDecoder().decode(Recovery.self, from: data),
-           saved.override.baseline != saved.override.applied {
-            if saved.bootSession == Self.bootSession {
-                recovery = saved
-            } else if Self.bootSession != nil {
-                try? FileManager.default.removeItem(at: url)
-            }
-        }
+        Self.initialized = true
         SessionActivity.shared.onChange { [weak self] active in
             if active {
                 self?.refresh()
             } else {
-                self?.update(requested: nil)
+                self?.leaveSession()
             }
         }
     }
 
     static func recoverAtLaunch() {
-        guard hasRecovery else { return }
+        guard hasJournal else { return }
         let service = shared
+        service.recoveryPending = true
         service.observeWorkspaceIfNeeded()
-        if SessionActivity.shared.isActive { service.update(requested: nil) }
+        service.refresh()
     }
 
     static func restoreBeforeTermination() {
-        guard AppFeature.functionKeys.isAvailable || hasRecovery else { return }
+        guard initialized || hasJournal else { return }
         let service = shared
-        service.rules.removeAll()
         service.stopObservingWorkspace()
-        if SessionActivity.shared.isActive { service.update(requested: nil) }
+        _ = service.update(requested: nil)
+        service.releaseOwnership()
+    }
+
+    /// Full uninstall must not remove a legacy record before the mode it owns is restored.
+    static func suspendForUninstall() -> Bool {
+        let service = shared
+        service.suspendedForUninstall = true
+        service.stopObservingWorkspace()
+        switch service.update(requested: nil) {
+        case .done: return true
+        case .busy: return !Self.fileExists(at: Self.legacyRecoveryURL)
+        case .failed: return false
+        }
+    }
+
+    static func resumeAfterFailedUninstall() {
+        guard initialized else { return }
+        let service = shared
+        guard service.suspendedForUninstall else { return }
+        service.suspendedForUninstall = false
+        if hasJournal { service.recoveryPending = true }
+        service.syncWithPreferences()
     }
 
     func syncWithPreferences() {
+        guard !suspendedForUninstall else { return }
         let defaults = UserDefaults.standard
         rules = AppFeature.functionKeys.isAvailable && defaults.bool(forKey: DefaultsKey.functionKeysEnabled)
             ? FunctionKeyMode.rules(from: defaults.dictionary(forKey: DefaultsKey.functionKeyRules)) : [:]
-        if rules.isEmpty && recovery == nil {
-            stopObservingWorkspace()
-            hasError = false
-        } else {
+        if !rules.isEmpty || ownership?.isHeld == true || recoveryPending {
             observeWorkspaceIfNeeded()
             refresh()
+        } else {
+            stopObservingWorkspace()
+            hasError = false
         }
     }
 
     private func observeWorkspaceIfNeeded() {
-        guard observers.isEmpty, !rules.isEmpty || recovery != nil else { return }
+        guard observers.isEmpty else { return }
         let center = workspace.notificationCenter
         observers = [
             center.addObserver(forName: NSWorkspace.didActivateApplicationNotification,
@@ -106,57 +129,188 @@ final class FunctionKeyService: ObservableObject {
                 self?.refresh()
             },
         ]
+        releaseObserver = DistributedNotificationCenter.default().addObserver(
+            forName: FunctionKeyOwnership.didReleaseNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            guard let self, self.waitingForOwnership else { return }
+            self.refresh()
+        }
     }
 
     private func stopObservingWorkspace() {
         for observer in observers { workspace.notificationCenter.removeObserver(observer) }
         observers.removeAll()
+        if let releaseObserver {
+            DistributedNotificationCenter.default().removeObserver(releaseObserver)
+            self.releaseObserver = nil
+        }
+        retry?.cancel()
+        retry = nil
+        waitingForOwnership = false
         sleeping = false
     }
 
-    private func refresh() {
-        guard SessionActivity.shared.isActive else { return }
-        let bundleID = sleeping ? nil : workspace.frontmostApplication?.bundleIdentifier
-        update(requested: bundleID.flatMap { rules[$0] })
+    private func leaveSession() {
+        guard ownership?.isHeld == true else { return }
+        retry?.cancel()
+        retry = nil
+        // The new user might already be active by the time this notice arrives.
+        // If so, keep our journal for the next activation and leave their mode alone.
+        _ = update(requested: nil)
+        recoveryPending = Self.hasJournal
+        releaseOwnership()
     }
 
-    private func update(requested: FunctionKeyMode?) {
-        guard requested != nil || recovery != nil else { return }
-        // Retry an outstanding restoration on activation or wake even if there are no rules left.
-        defer {
-            if rules.isEmpty && recovery == nil { stopObservingWorkspace() }
+    private func refresh(retrying: Bool = false) {
+        guard !suspendedForUninstall, !observers.isEmpty else { return }
+        retry?.cancel()
+        retry = nil
+        waitingForOwnership = false
+        if !retrying { failedAttempts = 0 }
+        guard SessionActivity.shared.isActive, Self.isOnConsole else { return }
+        let bundleID = sleeping ? nil : workspace.frontmostApplication?.bundleIdentifier
+        let requested = bundleID.flatMap { rules[$0] }
+        guard requested != nil || ownership?.isHeld == true || recoveryPending else { return }
+        let result = update(requested: requested)
+        hasError = result == .failed
+        switch result {
+        case .done:
+            recoveryPending = false
+        case .busy:
+            recoveryPending = Self.fileExists(at: Self.legacyRecoveryURL)
+            // Normal release wakes us through the notification. A slow check
+            // also picks up the lock if the owning process exits abruptly.
+            waitingForOwnership = requested != nil || recoveryPending
+            if waitingForOwnership { scheduleRetry(after: 1) }
+        case .failed:
+            if failedAttempts < 3 {
+                failedAttempts += 1
+                scheduleRetry(after: 0.25 * Double(failedAttempts))
+            }
         }
-        hasError = !withHIDSystem { connection in
+        if rules.isEmpty && ownership?.isHeld != true && !recoveryPending {
+            stopObservingWorkspace()
+        }
+    }
+
+    private func scheduleRetry(after delay: TimeInterval) {
+        let work = DispatchWorkItem { [weak self] in self?.refresh(retrying: true) }
+        retry = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private static var hasJournal: Bool {
+        fileExists(at: ownershipLock?.recoveryURL) || fileExists(at: legacyRecoveryURL)
+    }
+
+    private static func fileExists(at url: URL?) -> Bool {
+        guard let url else { return false }
+        return FileManager.default.fileExists(atPath: url.path)
+    }
+
+    private func update(requested: FunctionKeyMode?) -> UpdateResult {
+        guard requested != nil || ownership?.isHeld == true || Self.hasJournal else { return .done }
+        guard Self.isOnConsole, let ownership else { return .failed }
+        if !ownership.isHeld {
+            switch ownership.acquire() {
+            case .busy: return .busy
+            case .unavailable: return .failed
+            case .acquired: break
+            }
+            guard loadRecovery(into: ownership.recoveryURL) else {
+                releaseOwnership()
+                return .failed
+            }
+        }
+        if requested == nil && recovery == nil {
+            releaseOwnership()
+            return .done
+        }
+        let updated = withHIDSystem { connection in
             guard let current = Self.readMode(connection) else { return false }
             let (target, next) = FunctionKeyOverride.transition(
-                current: current, requested: requested, previous: recovery?.override)
-            // Record the baseline before changing the driver. If Vorssaint is
-            // killed, the next launch can still return the mode to macOS.
+                current: current, requested: requested, savedSystemMode: Self.savedSystemMode(),
+                previous: recovery?.override)
+            // A crash between this write and the driver update leaves enough
+            // information for the next process that acquires the lock.
             if let next, next != recovery?.override {
-                guard saveRecovery(next) else { return false }
+                guard let bootSession = Self.bootSession,
+                      saveRecovery(Recovery(bootSession: bootSession, override: next), to: ownership.recoveryURL)
+                else { return false }
             }
             if target != current {
-                guard IOHIDSetCFTypeParameter(connection, kIOHIDFKeyModeKey as CFString,
+                guard Self.isOnConsole,
+                      IOHIDSetCFTypeParameter(connection, kIOHIDFKeyModeKey as CFString,
                                               target.hidValue as CFNumber) == KERN_SUCCESS,
                       Self.readMode(connection) == target else { return false }
             }
             if next == nil, recovery != nil {
-                guard let url = Self.recoveryURL, (try? FileManager.default.removeItem(at: url)) != nil else {
-                    return false
-                }
+                guard removeRecord(at: ownership.recoveryURL) else { return false }
                 recovery = nil
             }
             return true
         }
+        guard updated else { return .failed }
+        if requested == nil { releaseOwnership() }
+        return .done
     }
 
-    private func saveRecovery(_ override: FunctionKeyOverride) -> Bool {
-        guard let bootSession = Self.bootSession, let url = Self.recoveryURL,
-              PrivateFileStore.createDirectory(at: url.deletingLastPathComponent()) else { return false }
-        let record = Recovery(bootSession: bootSession, override: override)
+    private func loadRecovery(into url: URL) -> Bool {
+        guard let bootSession = Self.bootSession else { return false }
+        do {
+            for candidate in [url, Self.legacyRecoveryURL].compactMap({ $0 }) where Self.fileExists(at: candidate) {
+                let saved = try JSONDecoder().decode(Recovery.self, from: Data(contentsOf: candidate))
+                if recovery == nil, saved.bootSession == bootSession, saved.override.baseline != saved.override.applied {
+                    if candidate == url {
+                        recovery = saved
+                    } else if !saveRecovery(saved, to: url) {
+                        return false
+                    }
+                }
+                if candidate != url || recovery == nil {
+                    guard removeRecord(at: candidate) else { return false }
+                }
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private func saveRecovery(_ record: Recovery, to url: URL) -> Bool {
         guard let data = try? JSONEncoder().encode(record), PrivateFileStore.write(data, to: url) else { return false }
         recovery = record
         return true
+    }
+
+    private func removeRecord(at url: URL) -> Bool {
+        do {
+            try FileManager.default.removeItem(at: url)
+            return true
+        } catch {
+            return !Self.fileExists(at: url)
+        }
+    }
+
+    private func releaseOwnership() {
+        recovery = nil
+        ownership?.release()
+    }
+
+    private static var isOnConsole: Bool {
+        var uid: uid_t = 0
+        guard SCDynamicStoreCopyConsoleUser(nil, &uid, nil) != nil else { return false }
+        return uid == getuid()
+    }
+
+    private static func savedSystemMode() -> FunctionKeyMode? {
+        let key = "com.apple.keyboard.fnState" as CFString
+        // Refresh the global preference cache before reading another process's updates.
+        guard CFPreferencesSynchronize(kCFPreferencesAnyApplication, kCFPreferencesCurrentUser,
+                                      kCFPreferencesAnyHost) else { return nil }
+        let saved = CFPreferencesCopyValue(key, kCFPreferencesAnyApplication,
+                                          kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+        return (saved as? Bool ?? false) ? .standard : .media
     }
 
     private func withHIDSystem(_ body: (io_connect_t) -> Bool) -> Bool {
